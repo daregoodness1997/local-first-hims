@@ -25,10 +25,10 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 
 /**
  * Returns the string value to use in <option> elements for a patient.
- * Both Tauri and browser modes use the local numeric id.
+ * Both Tauri and browser modes use the UUID id directly.
  */
 export function getPatientOptionValue(p: Patient): string {
-  return String(p.id);
+  return p.id;
 }
 
 // ── Auth ─────────────────────────────────────────────────
@@ -153,7 +153,7 @@ export async function createPatient(patient: CreatePatient): Promise<void> {
   await browserDb.createPatient(patient);
 }
 
-export async function deletePatient(id: number): Promise<void> {
+export async function deletePatient(id: string): Promise<void> {
   if (isTauri()) {
     await tauriInvoke("delete_patient", { id });
     return;
@@ -176,16 +176,11 @@ export async function createAppointment(appt: {
 }): Promise<void> {
   if (isTauri()) {
     await tauriInvoke("create_appointment", {
-      appointment: { ...appt, patient_id: parseInt(appt.patient_id, 10) },
+      appointment: appt,
     });
     return;
   }
-  await browserDb.createAppointment({
-    patient_id: parseInt(appt.patient_id, 10),
-    doctor: appt.doctor,
-    datetime: appt.datetime,
-    notes: appt.notes,
-  });
+  await browserDb.createAppointment(appt);
 }
 
 // ── Bills ────────────────────────────────────────────────
@@ -202,15 +197,11 @@ export async function createBill(bill: {
 }): Promise<void> {
   if (isTauri()) {
     await tauriInvoke("create_bill", {
-      bill: { ...bill, patient_id: parseInt(bill.patient_id, 10) },
+      bill,
     });
     return;
   }
-  await browserDb.createBill({
-    patient_id: parseInt(bill.patient_id, 10),
-    description: bill.description,
-    amount: bill.amount,
-  });
+  await browserDb.createBill(bill);
 }
 
 export async function markBillPaid(bill: Bill): Promise<void> {

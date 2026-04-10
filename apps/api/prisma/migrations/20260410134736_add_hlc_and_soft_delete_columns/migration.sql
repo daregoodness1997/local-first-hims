@@ -1,0 +1,17 @@
+-- AlterTable
+ALTER TABLE "appointments" ADD COLUMN     "hlc_counter" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "hlc_node" TEXT NOT NULL DEFAULT '',
+ADD COLUMN     "hlc_ts" BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN     "is_deleted" BOOLEAN NOT NULL DEFAULT false;
+
+-- AlterTable
+ALTER TABLE "bills" ADD COLUMN     "hlc_counter" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "hlc_node" TEXT NOT NULL DEFAULT '',
+ADD COLUMN     "hlc_ts" BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN     "is_deleted" BOOLEAN NOT NULL DEFAULT false;
+
+-- AlterTable
+ALTER TABLE "patients" ADD COLUMN     "hlc_counter" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN     "hlc_node" TEXT NOT NULL DEFAULT '',
+ADD COLUMN     "hlc_ts" BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN     "is_deleted" BOOLEAN NOT NULL DEFAULT false;

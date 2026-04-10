@@ -3,6 +3,8 @@
  * Mirrors every Tauri command so the app can be fully offline-first
  * even when running in a plain browser (no Rust backend).
  *
+ * Uses UUID primary keys (matching the remote PostgreSQL IDs) and
+ * Hybrid Logical Clock (HLC) timestamps for CRDT-based merging.
  * Data is persisted to IndexedDB so it survives page reloads.
  */
 
@@ -16,7 +18,9 @@ import type {
   SyncQueueEntry,
   UserRole,
   AuthSession,
+  HLC,
 } from "@hims/shared";
+import { hlcNow, hlcIncrement, hlcCompare } from "@hims/shared";
 
 // ── Singleton DB ─────────────────────────────────────────
 
@@ -25,6 +29,12 @@ const IDB_STORE = "db";
 const IDB_KEY = "main";
 
 let dbPromise: Promise<Database> | null = null;
+let _localHlc: HLC = { ts: 0, counter: 0, node: "" };
+
+function tickHlc(): HLC {
+  _localHlc = hlcIncrement(_localHlc, _localHlc.node);
+  return _localHlc;
+}
 
 /** Get (or create) the singleton sql.js Database. */
 export function getDb(): Promise<Database> {
@@ -44,55 +54,87 @@ async function initDatabase(): Promise<Database> {
   const db = saved ? new SQL.Database(saved) : new SQL.Database();
 
   db.run("PRAGMA foreign_keys = ON;");
+
+  // Check if existing DB has the old INTEGER-PK schema. If so, drop all tables
+  // and start fresh — the old numeric IDs are incompatible with UUID-based CRDT.
+  const patientsInfo = db.exec("PRAGMA table_info(patients)");
+  if (patientsInfo.length > 0) {
+    const idCol = patientsInfo[0].values.find((row) => row[1] === "id");
+    if (idCol && (idCol[2] as string).toUpperCase() === "INTEGER") {
+      db.run("DROP TABLE IF EXISTS sync_queue");
+      db.run("DROP TABLE IF EXISTS bills");
+      db.run("DROP TABLE IF EXISTS appointments");
+      db.run("DROP TABLE IF EXISTS patients");
+      db.run("DROP TABLE IF EXISTS sync_meta");
+      db.run("DROP TABLE IF EXISTS auth_session");
+    }
+  }
+
   runMigrations(db);
+
+  // Initialise the local HLC node id
+  let nodeId = queryOne<{ value: string }>(db, "SELECT value FROM sync_meta WHERE key = 'device_id'")?.value ?? null;
+  if (!nodeId) {
+    nodeId = crypto.randomUUID();
+    db.run("INSERT INTO sync_meta (key, value) VALUES ('device_id', ?)", [nodeId]);
+    await persist(db);
+  }
+  _localHlc = hlcNow(nodeId);
+
   return db;
 }
 
 function runMigrations(db: Database): void {
   db.run(`
     CREATE TABLE IF NOT EXISTS patients (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      server_id   TEXT    UNIQUE,
+      id          TEXT PRIMARY KEY,
       name        TEXT    NOT NULL,
       age         INTEGER NOT NULL,
       gender      TEXT    NOT NULL,
       phone       TEXT    NOT NULL DEFAULT '',
       address     TEXT    NOT NULL DEFAULT '',
+      is_deleted  INTEGER NOT NULL DEFAULT 0,
+      hlc_ts      INTEGER NOT NULL DEFAULT 0,
+      hlc_counter INTEGER NOT NULL DEFAULT 0,
+      hlc_node    TEXT    NOT NULL DEFAULT '',
       updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
       created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS appointments (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      server_id   TEXT    UNIQUE,
-      patient_id  INTEGER NOT NULL REFERENCES patients(id),
+      id          TEXT PRIMARY KEY,
+      patient_id  TEXT    NOT NULL REFERENCES patients(id),
       doctor      TEXT    NOT NULL,
       datetime    TEXT    NOT NULL,
       status      TEXT    NOT NULL DEFAULT 'Scheduled',
       notes       TEXT    NOT NULL DEFAULT '',
+      is_deleted  INTEGER NOT NULL DEFAULT 0,
+      hlc_ts      INTEGER NOT NULL DEFAULT 0,
+      hlc_counter INTEGER NOT NULL DEFAULT 0,
+      hlc_node    TEXT    NOT NULL DEFAULT '',
       updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
       created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS bills (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      server_id   TEXT    UNIQUE,
-      patient_id  INTEGER NOT NULL REFERENCES patients(id),
+      id          TEXT PRIMARY KEY,
+      patient_id  TEXT    NOT NULL REFERENCES patients(id),
       description TEXT    NOT NULL,
       amount      REAL    NOT NULL,
       status      TEXT    NOT NULL DEFAULT 'Pending',
+      is_deleted  INTEGER NOT NULL DEFAULT 0,
+      hlc_ts      INTEGER NOT NULL DEFAULT 0,
+      hlc_counter INTEGER NOT NULL DEFAULT 0,
+      hlc_node    TEXT    NOT NULL DEFAULT '',
       updated_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
       created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS sync_queue (
-      id              INTEGER PRIMARY KEY AUTOINCREMENT,
-      idempotency_key TEXT    NOT NULL UNIQUE,
-      entity_type     TEXT    NOT NULL,
-      entity_id       INTEGER NOT NULL,
-      operation       TEXT    NOT NULL,
-      payload         TEXT    NOT NULL DEFAULT '{}',
-      status          TEXT    NOT NULL DEFAULT 'pending',
-      retry_count     INTEGER NOT NULL DEFAULT 0,
-      error_message   TEXT,
-      created_at      TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      entity_type TEXT    NOT NULL,
+      entity_id   TEXT    NOT NULL,
+      status      TEXT    NOT NULL DEFAULT 'pending',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      error_message TEXT,
+      created_at  TEXT    NOT NULL DEFAULT (datetime('now','localtime'))
     );
     CREATE TABLE IF NOT EXISTS sync_meta (
       key   TEXT PRIMARY KEY,
@@ -109,13 +151,21 @@ function runMigrations(db: Database): void {
     );
   `);
 
-  // Migrate existing sync_queue tables that lack idempotency_key
-  try {
-    db.run("SELECT idempotency_key FROM sync_queue LIMIT 1");
-  } catch {
-    db.run("ALTER TABLE sync_queue ADD COLUMN idempotency_key TEXT");
-    db.run("UPDATE sync_queue SET idempotency_key = hex(randomblob(16)) WHERE idempotency_key IS NULL");
-    db.run("CREATE UNIQUE INDEX IF NOT EXISTS uq_sync_queue_idempotency ON sync_queue(idempotency_key)");
+  // Migrate existing tables that were created before CRDT columns were added.
+  const crdtMigrations = [
+    { table: "patients", columns: ["is_deleted INTEGER NOT NULL DEFAULT 0", "hlc_ts INTEGER NOT NULL DEFAULT 0", "hlc_counter INTEGER NOT NULL DEFAULT 0", "hlc_node TEXT NOT NULL DEFAULT ''"] },
+    { table: "appointments", columns: ["is_deleted INTEGER NOT NULL DEFAULT 0", "hlc_ts INTEGER NOT NULL DEFAULT 0", "hlc_counter INTEGER NOT NULL DEFAULT 0", "hlc_node TEXT NOT NULL DEFAULT ''"] },
+    { table: "bills", columns: ["is_deleted INTEGER NOT NULL DEFAULT 0", "hlc_ts INTEGER NOT NULL DEFAULT 0", "hlc_counter INTEGER NOT NULL DEFAULT 0", "hlc_node TEXT NOT NULL DEFAULT ''"] },
+  ];
+  for (const { table, columns } of crdtMigrations) {
+    const info = db.exec(`PRAGMA table_info(${table})`);
+    const existing = new Set(info[0]?.values.map((row) => row[1] as string) ?? []);
+    for (const colDef of columns) {
+      const colName = colDef.split(" ")[0];
+      if (!existing.has(colName)) {
+        db.run(`ALTER TABLE ${table} ADD COLUMN ${colDef}`);
+      }
+    }
   }
 }
 
@@ -177,18 +227,19 @@ function queryOne<T>(db: Database, sql: string, params: SqlValue[] = []): T | nu
   return rows[0] ?? null;
 }
 
-function execGetLastId(db: Database, sql: string, params: SqlValue[] = []): number {
-  db.run(sql, params);
-  const row = queryOne<{ id: number }>(db, "SELECT last_insert_rowid() as id");
-  return row!.id;
-}
-
-function enqueueSync(db: Database, entityType: string, entityId: number, operation: string, payload: string): void {
-  const key = crypto.randomUUID();
-  db.run(
-    "INSERT INTO sync_queue (idempotency_key, entity_type, entity_id, operation, payload) VALUES (?, ?, ?, ?, ?)",
-    [key, entityType, entityId, operation, payload],
+function enqueueSync(db: Database, entityType: string, entityId: string): void {
+  // Deduplicate: if an entry for this entity is already pending, skip
+  const existing = queryOne<{ id: number }>(
+    db,
+    "SELECT id FROM sync_queue WHERE entity_type = ? AND entity_id = ? AND status = 'pending'",
+    [entityType, entityId],
   );
+  if (!existing) {
+    db.run(
+      "INSERT INTO sync_queue (entity_type, entity_id) VALUES (?, ?)",
+      [entityType, entityId],
+    );
+  }
 }
 
 function now(): string {
@@ -199,18 +250,18 @@ function now(): string {
 
 export async function getDashboardStats(): Promise<DashboardStats> {
   const db = await getDb();
-  const total_patients = queryOne<{ c: number }>(db, "SELECT COUNT(*) as c FROM patients")!.c;
+  const total_patients = queryOne<{ c: number }>(db, "SELECT COUNT(*) as c FROM patients WHERE is_deleted = 0")!.c;
   const todays_appointments = queryOne<{ c: number }>(
     db,
-    "SELECT COUNT(*) as c FROM appointments WHERE date(datetime) = date('now','localtime')",
+    "SELECT COUNT(*) as c FROM appointments WHERE is_deleted = 0 AND date(datetime) = date('now','localtime')",
   )!.c;
   const pending_bills = queryOne<{ c: number }>(
     db,
-    "SELECT COUNT(*) as c FROM bills WHERE status = 'Pending'",
+    "SELECT COUNT(*) as c FROM bills WHERE is_deleted = 0 AND status = 'Pending'",
   )!.c;
   const rev = queryOne<{ r: number }>(
     db,
-    "SELECT COALESCE(SUM(amount), 0.0) as r FROM bills WHERE status = 'Paid' AND created_at >= date('now','start of month','localtime')",
+    "SELECT COALESCE(SUM(amount), 0.0) as r FROM bills WHERE is_deleted = 0 AND status = 'Paid' AND created_at >= date('now','start of month','localtime')",
   )!;
   return {
     total_patients,
@@ -224,39 +275,43 @@ export async function getDashboardStats(): Promise<DashboardStats> {
 
 export async function listPatients(): Promise<Patient[]> {
   const db = await getDb();
-  return queryAll<Patient>(
+  const rows = queryAll<Record<string, SqlValue>>(
     db,
-    "SELECT id, server_id, name, age, gender, phone, address, updated_at, created_at FROM patients ORDER BY id DESC",
+    "SELECT id, name, age, gender, phone, address, is_deleted, hlc_ts, hlc_counter, hlc_node, updated_at, created_at FROM patients WHERE is_deleted = 0 ORDER BY created_at DESC",
   );
+  return rows.map(toPatient);
 }
 
-export async function createPatient(p: CreatePatient): Promise<number> {
+export async function createPatient(p: CreatePatient): Promise<string> {
   const db = await getDb();
-  const id = execGetLastId(
-    db,
-    "INSERT INTO patients (name, age, gender, phone, address) VALUES (?, ?, ?, ?, ?)",
-    [p.name, p.age, p.gender, p.phone, p.address],
+  const id = crypto.randomUUID();
+  const hlc = tickHlc();
+  db.run(
+    "INSERT INTO patients (id, name, age, gender, phone, address, hlc_ts, hlc_counter, hlc_node) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [id, p.name, p.age, p.gender, p.phone, p.address, hlc.ts, hlc.counter, hlc.node],
   );
-  const payload = JSON.stringify({ name: p.name, age: p.age, gender: p.gender, phone: p.phone, address: p.address });
-  enqueueSync(db, "patient", id, "create", payload);
+  enqueueSync(db, "patient", id);
   await persist(db);
   return id;
 }
 
-export async function deletePatient(id: number): Promise<void> {
+export async function deletePatient(id: string): Promise<void> {
   const db = await getDb();
-  const patient = queryOne<{ server_id: string | null }>(db, "SELECT server_id FROM patients WHERE id = ?", [id]);
-
-  // Manual cascade — no ON DELETE CASCADE in schema
-  db.run("DELETE FROM appointments WHERE patient_id = ?", [id]);
-  db.run("DELETE FROM bills WHERE patient_id = ?", [id]);
-  db.run("DELETE FROM patients WHERE id = ?", [id]);
-
-  if (patient?.server_id) {
-    const payload = JSON.stringify({ server_id: patient.server_id });
-    enqueueSync(db, "patient", id, "delete", payload);
-  }
-
+  const hlc = tickHlc();
+  db.run(
+    "UPDATE patients SET is_deleted = 1, hlc_ts = ?, hlc_counter = ?, hlc_node = ?, updated_at = ? WHERE id = ?",
+    [hlc.ts, hlc.counter, hlc.node, now(), id],
+  );
+  // Soft-delete related records
+  db.run(
+    "UPDATE appointments SET is_deleted = 1, hlc_ts = ?, hlc_counter = ?, hlc_node = ?, updated_at = ? WHERE patient_id = ? AND is_deleted = 0",
+    [hlc.ts, hlc.counter, hlc.node, now(), id],
+  );
+  db.run(
+    "UPDATE bills SET is_deleted = 1, hlc_ts = ?, hlc_counter = ?, hlc_node = ?, updated_at = ? WHERE patient_id = ? AND is_deleted = 0",
+    [hlc.ts, hlc.counter, hlc.node, now(), id],
+  );
+  enqueueSync(db, "patient", id);
   await persist(db);
 }
 
@@ -264,33 +319,29 @@ export async function deletePatient(id: number): Promise<void> {
 
 export async function listAppointments(): Promise<Appointment[]> {
   const db = await getDb();
-  return queryAll<Appointment>(
+  const rows = queryAll<Record<string, SqlValue>>(
     db,
-    `SELECT a.id, a.server_id, a.patient_id, p.name as patient_name,
-            a.doctor, a.datetime, a.status, a.notes, a.updated_at, a.created_at
+    `SELECT a.id, a.patient_id, p.name as patient_name,
+            a.doctor, a.datetime, a.status, a.notes,
+            a.is_deleted, a.hlc_ts, a.hlc_counter, a.hlc_node,
+            a.updated_at, a.created_at
      FROM appointments a
      LEFT JOIN patients p ON p.id = a.patient_id
+     WHERE a.is_deleted = 0
      ORDER BY a.datetime DESC`,
   );
+  return rows.map(toAppointment);
 }
 
-export async function createAppointment(a: { patient_id: number; doctor: string; datetime: string; notes: string }): Promise<number> {
+export async function createAppointment(a: { patient_id: string; doctor: string; datetime: string; notes: string }): Promise<string> {
   const db = await getDb();
-  const id = execGetLastId(
-    db,
-    "INSERT INTO appointments (patient_id, doctor, datetime, notes) VALUES (?, ?, ?, ?)",
-    [a.patient_id, a.doctor, a.datetime, a.notes],
+  const id = crypto.randomUUID();
+  const hlc = tickHlc();
+  db.run(
+    "INSERT INTO appointments (id, patient_id, doctor, datetime, notes, hlc_ts, hlc_counter, hlc_node) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    [id, a.patient_id, a.doctor, a.datetime, a.notes, hlc.ts, hlc.counter, hlc.node],
   );
-  // Look up patient's server_id so sync push can reference the Postgres UUID
-  const patient = queryOne<{ server_id: string | null }>(db, "SELECT server_id FROM patients WHERE id = ?", [a.patient_id]);
-  const payload = JSON.stringify({
-    patient_id: a.patient_id,
-    patient_server_id: patient?.server_id ?? null,
-    doctor: a.doctor,
-    datetime: a.datetime,
-    notes: a.notes,
-  });
-  enqueueSync(db, "appointment", id, "create", payload);
+  enqueueSync(db, "appointment", id);
   await persist(db);
   return id;
 }
@@ -299,42 +350,41 @@ export async function createAppointment(a: { patient_id: number; doctor: string;
 
 export async function listBills(): Promise<Bill[]> {
   const db = await getDb();
-  return queryAll<Bill>(
+  const rows = queryAll<Record<string, SqlValue>>(
     db,
-    `SELECT b.id, b.server_id, b.patient_id, p.name as patient_name,
-            b.description, b.amount, b.status, b.updated_at, b.created_at
+    `SELECT b.id, b.patient_id, p.name as patient_name,
+            b.description, b.amount, b.status,
+            b.is_deleted, b.hlc_ts, b.hlc_counter, b.hlc_node,
+            b.updated_at, b.created_at
      FROM bills b
      LEFT JOIN patients p ON p.id = b.patient_id
-     ORDER BY b.id DESC`,
+     WHERE b.is_deleted = 0
+     ORDER BY b.created_at DESC`,
   );
+  return rows.map(toBill);
 }
 
-export async function createBill(b: { patient_id: number; description: string; amount: number }): Promise<number> {
+export async function createBill(b: { patient_id: string; description: string; amount: number }): Promise<string> {
   const db = await getDb();
-  const id = execGetLastId(
-    db,
-    "INSERT INTO bills (patient_id, description, amount) VALUES (?, ?, ?)",
-    [b.patient_id, b.description, b.amount],
+  const id = crypto.randomUUID();
+  const hlc = tickHlc();
+  db.run(
+    "INSERT INTO bills (id, patient_id, description, amount, hlc_ts, hlc_counter, hlc_node) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    [id, b.patient_id, b.description, b.amount, hlc.ts, hlc.counter, hlc.node],
   );
-  // Look up patient's server_id so sync push can reference the Postgres UUID
-  const patient = queryOne<{ server_id: string | null }>(db, "SELECT server_id FROM patients WHERE id = ?", [b.patient_id]);
-  const payload = JSON.stringify({
-    patient_id: b.patient_id,
-    patient_server_id: patient?.server_id ?? null,
-    description: b.description,
-    amount: b.amount,
-  });
-  enqueueSync(db, "bill", id, "create", payload);
+  enqueueSync(db, "bill", id);
   await persist(db);
   return id;
 }
 
-export async function markBillPaid(id: number): Promise<void> {
+export async function markBillPaid(id: string): Promise<void> {
   const db = await getDb();
-  db.run("UPDATE bills SET status = 'Paid', updated_at = ? WHERE id = ?", [now(), id]);
-  const bill = queryOne<{ server_id: string | null; updated_at: string }>(db, "SELECT server_id, updated_at FROM bills WHERE id = ?", [id]);
-  const payload = JSON.stringify({ status: "Paid", server_id: bill?.server_id ?? null, updated_at: bill?.updated_at ?? null });
-  enqueueSync(db, "bill", id, "update", payload);
+  const hlc = tickHlc();
+  db.run(
+    "UPDATE bills SET status = 'Paid', hlc_ts = ?, hlc_counter = ?, hlc_node = ?, updated_at = ? WHERE id = ?",
+    [hlc.ts, hlc.counter, hlc.node, now(), id],
+  );
+  enqueueSync(db, "bill", id);
   await persist(db);
 }
 
@@ -342,42 +392,11 @@ export async function markBillPaid(id: number): Promise<void> {
 
 export async function getPendingSyncEntries(): Promise<SyncQueueEntry[]> {
   const db = await getDb();
-  const entries = queryAll<SyncQueueEntry>(
+  return queryAll<SyncQueueEntry>(
     db,
-    `SELECT id, idempotency_key, entity_type, entity_id, operation, payload, status, retry_count, error_message, created_at
+    `SELECT id, entity_type, entity_id, status, retry_count, error_message, created_at
      FROM sync_queue WHERE status = 'pending' ORDER BY id ASC`,
   );
-
-  // Re-resolve patient_server_id for appointment/bill creates in case the
-  // patient was synced after this entry was enqueued.
-  for (const entry of entries) {
-    if ((entry.entity_type === "appointment" || entry.entity_type === "bill") && entry.operation === "create") {
-      const payload = JSON.parse(entry.payload);
-      if (!payload.patient_server_id && payload.patient_id != null) {
-        const patient = queryOne<{ server_id: string | null }>(db, "SELECT server_id FROM patients WHERE id = ?", [payload.patient_id]);
-        if (patient?.server_id) {
-          payload.patient_server_id = patient.server_id;
-          entry.payload = JSON.stringify(payload);
-        }
-      }
-    }
-
-    // Re-resolve server_id for updates/deletes in case the entity was synced
-    // after this queue entry was enqueued (e.g. markBillPaid before first push).
-    if (entry.operation === "update" || entry.operation === "delete") {
-      const payload = JSON.parse(entry.payload);
-      if (!payload.server_id) {
-        const table = entry.entity_type === "patient" ? "patients" : entry.entity_type === "appointment" ? "appointments" : "bills";
-        const row = queryOne<{ server_id: string | null }>(db, `SELECT server_id FROM ${table} WHERE id = ?`, [entry.entity_id]);
-        if (row?.server_id) {
-          payload.server_id = row.server_id;
-          entry.payload = JSON.stringify(payload);
-        }
-      }
-    }
-  }
-
-  return entries;
 }
 
 export async function markSyncEntriesSynced(ids: number[]): Promise<void> {
@@ -428,80 +447,179 @@ export async function setSyncMeta(key: string, value: string): Promise<void> {
   await persist(db);
 }
 
-export async function setEntityServerId(entityType: string, localId: number, serverId: string): Promise<void> {
+// ── Build full record state for sync push ────────────────
+
+export async function getEntityState(entityType: string, entityId: string): Promise<Record<string, unknown> | null> {
   const db = await getDb();
-  const table = entityType === "patient" ? "patients" : entityType === "appointment" ? "appointments" : entityType === "bill" ? "bills" : null;
-  if (!table) return;
-  db.run(`UPDATE ${table} SET server_id = ? WHERE id = ?`, [serverId, localId]);
-  await persist(db);
+  if (entityType === "patient") {
+    const row = queryOne<Record<string, SqlValue>>(
+      db,
+      "SELECT id, name, age, gender, phone, address, is_deleted, hlc_ts, hlc_counter, hlc_node, updated_at, created_at FROM patients WHERE id = ?",
+      [entityId],
+    );
+    if (!row) return null;
+    return {
+      id: row.id, name: row.name, age: row.age, gender: row.gender,
+      phone: row.phone, address: row.address,
+      is_deleted: row.is_deleted === 1,
+      hlc_ts: Number(row.hlc_ts), hlc_counter: Number(row.hlc_counter), hlc_node: row.hlc_node,
+      updated_at: row.updated_at, created_at: row.created_at,
+    };
+  }
+  if (entityType === "appointment") {
+    const row = queryOne<Record<string, SqlValue>>(
+      db,
+      "SELECT id, patient_id, doctor, datetime, status, notes, is_deleted, hlc_ts, hlc_counter, hlc_node, updated_at, created_at FROM appointments WHERE id = ?",
+      [entityId],
+    );
+    if (!row) return null;
+    return {
+      id: row.id, patient_id: row.patient_id, doctor: row.doctor,
+      datetime: row.datetime, status: row.status, notes: row.notes,
+      is_deleted: row.is_deleted === 1,
+      hlc_ts: Number(row.hlc_ts), hlc_counter: Number(row.hlc_counter), hlc_node: row.hlc_node,
+      updated_at: row.updated_at, created_at: row.created_at,
+    };
+  }
+  if (entityType === "bill") {
+    const row = queryOne<Record<string, SqlValue>>(
+      db,
+      "SELECT id, patient_id, description, amount, status, is_deleted, hlc_ts, hlc_counter, hlc_node, updated_at, created_at FROM bills WHERE id = ?",
+      [entityId],
+    );
+    if (!row) return null;
+    return {
+      id: row.id, patient_id: row.patient_id, description: row.description,
+      amount: row.amount, status: row.status,
+      is_deleted: row.is_deleted === 1,
+      hlc_ts: Number(row.hlc_ts), hlc_counter: Number(row.hlc_counter), hlc_node: row.hlc_node,
+      updated_at: row.updated_at, created_at: row.created_at,
+    };
+  }
+  return null;
 }
 
-// ── Upsert from server (pull) ────────────────────────────
+// ── CRDT Merge: apply pulled data using HLC comparison ──
 
 export async function applyPulledData(data: {
-  patients: { server_id: string; name: string; age: number; gender: string; phone: string; address: string; updated_at: string; created_at: string }[];
-  appointments: { server_id: string; patient_server_id: string; doctor: string; datetime: string; status: string; notes: string; updated_at: string; created_at: string }[];
-  bills: { server_id: string; patient_server_id: string; description: string; amount: number; status: string; updated_at: string; created_at: string }[];
+  patients: { id: string; name: string; age: number; gender: string; phone: string; address: string; is_deleted: boolean; hlc_ts: number; hlc_counter: number; hlc_node: string; updated_at: string; created_at: string }[];
+  appointments: { id: string; patient_id: string; doctor: string; datetime: string; status: string; notes: string; is_deleted: boolean; hlc_ts: number; hlc_counter: number; hlc_node: string; updated_at: string; created_at: string }[];
+  bills: { id: string; patient_id: string; description: string; amount: number; status: string; is_deleted: boolean; hlc_ts: number; hlc_counter: number; hlc_node: string; updated_at: string; created_at: string }[];
 }): Promise<void> {
   const db = await getDb();
 
   for (const p of data.patients) {
-    // Check if we already have a local row with this server_id
-    const existing = queryOne<{ id: number }>(db, "SELECT id FROM patients WHERE server_id = ?", [p.server_id]);
-    if (existing) {
-      db.run(
-        `UPDATE patients SET name = ?, age = ?, gender = ?, phone = ?, address = ?, updated_at = ?
-         WHERE server_id = ?`,
-        [p.name, p.age, p.gender, p.phone, p.address, p.updated_at, p.server_id],
-      );
-    } else {
-      db.run(
-        `INSERT INTO patients (server_id, name, age, gender, phone, address, updated_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [p.server_id, p.name, p.age, p.gender, p.phone, p.address, p.updated_at, p.created_at],
-      );
-    }
+    crdtUpsert(db, "patients", p.id,
+      { name: p.name, age: p.age, gender: p.gender, phone: p.phone, address: p.address },
+      p,
+    );
   }
 
   for (const a of data.appointments) {
-    const pat = queryOne<{ id: number }>(db, "SELECT id FROM patients WHERE server_id = ?", [a.patient_server_id]);
-    if (!pat) continue;
-    const existing = queryOne<{ id: number }>(db, "SELECT id FROM appointments WHERE server_id = ?", [a.server_id]);
-    if (existing) {
-      db.run(
-        `UPDATE appointments SET patient_id = ?, doctor = ?, datetime = ?, status = ?, notes = ?, updated_at = ?
-         WHERE server_id = ?`,
-        [pat.id, a.doctor, a.datetime, a.status, a.notes, a.updated_at, a.server_id],
-      );
-    } else {
-      db.run(
-        `INSERT INTO appointments (server_id, patient_id, doctor, datetime, status, notes, updated_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [a.server_id, pat.id, a.doctor, a.datetime, a.status, a.notes, a.updated_at, a.created_at],
-      );
-    }
+    crdtUpsert(db, "appointments", a.id,
+      { patient_id: a.patient_id, doctor: a.doctor, datetime: a.datetime, status: a.status, notes: a.notes },
+      a,
+    );
   }
 
   for (const b of data.bills) {
-    const pat = queryOne<{ id: number }>(db, "SELECT id FROM patients WHERE server_id = ?", [b.patient_server_id]);
-    if (!pat) continue;
-    const existing = queryOne<{ id: number }>(db, "SELECT id FROM bills WHERE server_id = ?", [b.server_id]);
-    if (existing) {
-      db.run(
-        `UPDATE bills SET patient_id = ?, description = ?, amount = ?, status = ?, updated_at = ?
-         WHERE server_id = ?`,
-        [pat.id, b.description, b.amount, b.status, b.updated_at, b.server_id],
-      );
-    } else {
-      db.run(
-        `INSERT INTO bills (server_id, patient_id, description, amount, status, updated_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [b.server_id, pat.id, b.description, b.amount, b.status, b.updated_at, b.created_at],
-      );
-    }
+    crdtUpsert(db, "bills", b.id,
+      { patient_id: b.patient_id, description: b.description, amount: b.amount, status: b.status },
+      b,
+    );
   }
 
   await persist(db);
+}
+
+/**
+ * Generic CRDT upsert: insert or update a row only if the incoming HLC wins.
+ */
+function crdtUpsert(
+  db: Database,
+  table: string,
+  id: string,
+  fields: Record<string, SqlValue>,
+  hlcData: { is_deleted: boolean; hlc_ts: number; hlc_counter: number; hlc_node: string; updated_at: string; created_at: string },
+): void {
+  const existing = queryOne<{ hlc_ts: number; hlc_counter: number; hlc_node: string }>(
+    db, `SELECT hlc_ts, hlc_counter, hlc_node FROM ${table} WHERE id = ?`, [id],
+  );
+
+  const incoming: HLC = { ts: hlcData.hlc_ts, counter: hlcData.hlc_counter, node: hlcData.hlc_node };
+
+  if (existing) {
+    const local: HLC = { ts: Number(existing.hlc_ts), counter: Number(existing.hlc_counter), node: existing.hlc_node as string };
+    if (hlcCompare(incoming, local) <= 0) return; // local wins — skip
+    const setClauses = Object.keys(fields).map((k) => `${k} = ?`);
+    setClauses.push("is_deleted = ?", "hlc_ts = ?", "hlc_counter = ?", "hlc_node = ?", "updated_at = ?");
+    const values: SqlValue[] = [
+      ...Object.values(fields),
+      hlcData.is_deleted ? 1 : 0,
+      hlcData.hlc_ts, hlcData.hlc_counter, hlcData.hlc_node, hlcData.updated_at,
+      id,
+    ];
+    db.run(`UPDATE ${table} SET ${setClauses.join(", ")} WHERE id = ?`, values);
+  } else {
+    const allFields = { id, ...fields, is_deleted: hlcData.is_deleted ? 1 : 0, hlc_ts: hlcData.hlc_ts, hlc_counter: hlcData.hlc_counter, hlc_node: hlcData.hlc_node, updated_at: hlcData.updated_at, created_at: hlcData.created_at };
+    const cols = Object.keys(allFields).join(", ");
+    const placeholders = Object.keys(allFields).map(() => "?").join(", ");
+    db.run(`INSERT INTO ${table} (${cols}) VALUES (${placeholders})`, Object.values(allFields) as SqlValue[]);
+  }
+}
+
+// ── Row → typed entity mappers ───────────────────────────
+
+function toPatient(row: Record<string, SqlValue>): Patient {
+  return {
+    id: row.id as string,
+    name: row.name as string,
+    age: row.age as number,
+    gender: row.gender as string,
+    phone: row.phone as string,
+    address: row.address as string,
+    is_deleted: row.is_deleted === 1,
+    hlc_ts: Number(row.hlc_ts),
+    hlc_counter: Number(row.hlc_counter),
+    hlc_node: row.hlc_node as string,
+    updated_at: row.updated_at as string,
+    created_at: row.created_at as string,
+  };
+}
+
+function toAppointment(row: Record<string, SqlValue>): Appointment {
+  return {
+    id: row.id as string,
+    patient_id: row.patient_id as string,
+    patient_name: row.patient_name as string | undefined,
+    doctor: row.doctor as string,
+    datetime: row.datetime as string,
+    status: row.status as Appointment["status"],
+    notes: row.notes as string,
+    is_deleted: row.is_deleted === 1,
+    hlc_ts: Number(row.hlc_ts),
+    hlc_counter: Number(row.hlc_counter),
+    hlc_node: row.hlc_node as string,
+    updated_at: row.updated_at as string,
+    created_at: row.created_at as string,
+  };
+}
+
+function toBill(row: Record<string, SqlValue>): Bill {
+  return {
+    id: row.id as string,
+    patient_id: row.patient_id as string,
+    patient_name: row.patient_name as string | undefined,
+    description: row.description as string,
+    amount: row.amount as number,
+    status: row.status as Bill["status"],
+    is_deleted: row.is_deleted === 1,
+    hlc_ts: Number(row.hlc_ts),
+    hlc_counter: Number(row.hlc_counter),
+    hlc_node: row.hlc_node as string,
+    updated_at: row.updated_at as string,
+    created_at: row.created_at as string,
+  };
 }
 
 // ── Auth Session ─────────────────────────────────────────

@@ -6,7 +6,7 @@ import type { Patient } from "@hims/shared";
 function Patients() {
   const [patients, setPatients] = useState<Patient[]>([]);
   const [showForm, setShowForm] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const { last_synced_at, triggerSync } = useSyncState();
 
   const loadPatients = () => {
@@ -17,7 +17,7 @@ function Patients() {
     loadPatients();
   }, [last_synced_at]);
 
-  const handleDelete = async (id: number) => {
+  const handleDelete = async (id: string) => {
     await deletePatient(id);
     setConfirmDeleteId(null);
     loadPatients();
@@ -59,8 +59,8 @@ function Patients() {
           </thead>
           <tbody>
             {patients.map((p) => (
-              <tr key={p.server_id ?? p.id}>
-                <td title={p.server_id ?? undefined}>{p.server_id ? p.server_id.slice(0, 8) : p.id}</td>
+              <tr key={p.id}>
+                <td title={String(p.id)}>{String(p.id).slice(0, 8)}</td>
                 <td>{p.name}</td>
                 <td>{p.age}</td>
                 <td>{p.gender}</td>

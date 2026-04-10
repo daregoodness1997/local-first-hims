@@ -68,18 +68,24 @@ function toDto(b: {
   description: string;
   amount: number;
   status: string;
+  isDeleted: boolean;
+  hlcTs: bigint;
+  hlcCounter: number;
+  hlcNode: string;
   updatedAt: Date;
   createdAt: Date;
 }) {
   return {
-    id: 0,
-    server_id: b.id,
-    patient_id: 0,
-    patient_server_id: b.patientId,
+    id: b.id,
+    patient_id: b.patientId,
     patient_name: b.patient.name,
     description: b.description,
     amount: b.amount,
     status: b.status,
+    is_deleted: b.isDeleted,
+    hlc_ts: Number(b.hlcTs),
+    hlc_counter: b.hlcCounter,
+    hlc_node: b.hlcNode,
     updated_at: b.updatedAt.toISOString(),
     created_at: b.createdAt.toISOString(),
   };

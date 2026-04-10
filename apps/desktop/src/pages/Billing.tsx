@@ -60,8 +60,8 @@ function Billing() {
           </thead>
           <tbody>
             {bills.map((b) => (
-              <tr key={b.server_id ?? b.id}>
-                <td title={b.server_id ?? undefined}>{b.server_id ? b.server_id.slice(0, 8) : b.id}</td>
+              <tr key={b.id}>
+                <td title={String(b.id)}>{String(b.id).slice(0, 8)}</td>
                 <td>{b.patient_name ?? b.patient_id}</td>
                 <td>{b.description}</td>
                 <td>${b.amount.toFixed(2)}</td>

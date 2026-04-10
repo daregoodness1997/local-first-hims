@@ -32,7 +32,7 @@ pub fn run() {
             commands::retry_failed_sync,
             commands::get_sync_meta,
             commands::set_sync_meta,
-            commands::set_entity_server_id,
+            commands::get_entity_state,
             commands::apply_pulled_data,
             commands::save_auth_session,
             commands::get_auth_session,

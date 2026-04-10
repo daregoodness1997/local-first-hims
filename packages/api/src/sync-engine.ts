@@ -1,41 +1,41 @@
 import type {
   SyncQueueEntry,
-  SyncPushEntry,
-  SyncPushResultItem,
-  SyncPushErrorItem,
+  SyncRecordState,
+  SyncPullResponse,
+  SyncPushResponse,
   SyncState,
-  SyncEntityType,
-  SyncOperation,
 } from "@hims/shared";
 
 /**
  * SyncEngine bridges the local Tauri/SQLite backend and the remote API.
- * It does NOT call Tauri or API directly — instead it relies on callbacks
- * that the consumer wires up. This keeps the package framework-agnostic.
+ * Uses state-based CRDT sync: pushes full record states with HLC timestamps,
+ * and merges pulled records using HLC comparison.
  */
 
 export interface SyncEngineCallbacks {
   /** Fetch all pending queue entries from local DB */
   getPendingEntries(): Promise<SyncQueueEntry[]>;
 
-  /** Push entries to the remote server; returns synced results and any errors */
-  pushToServer(entries: SyncPushEntry[]): Promise<{ synced: SyncPushResultItem[]; errors: SyncPushErrorItem[] }>;
+  /** Get the full record state for a given entity */
+  getEntityState(entityType: string, entityId: string): Promise<Record<string, unknown> | null>;
+
+  /** Push record states to the remote server; returns merged results */
+  pushToServer(
+    patients: SyncRecordState[],
+    appointments: SyncRecordState[],
+    bills: SyncRecordState[],
+  ): Promise<SyncPushResponse>;
 
   /** Pull new/updated records from server since `lastPulledAt` */
-  pullFromServer(lastPulledAt: string | null): Promise<{
-    patients: unknown[];
-    appointments: unknown[];
-    bills: unknown[];
-    server_time: string;
-  }>;
+  pullFromServer(lastPulledAt: string | null): Promise<SyncPullResponse>;
 
-  /** Mark queue entries as synced (by their local IDs) */
+  /** Mark queue entries as synced (by their queue IDs) */
   markSynced(entryIds: number[]): Promise<void>;
 
   /** Mark queue entries as failed with error message */
   markFailed(entryIds: number[], error: string): Promise<void>;
 
-  /** Apply pulled records into local DB (upsert by server_id) */
+  /** Apply pulled/merged records into local DB (CRDT merge by HLC) */
   applyPulledData(data: {
     patients: unknown[];
     appointments: unknown[];
@@ -64,7 +64,6 @@ export class SyncEngine {
 
   /**
    * Run a full sync cycle: push local changes, then pull remote changes.
-   * Returns the resulting sync state.
    */
   async sync(): Promise<SyncState> {
     if (this._isSyncing) {
@@ -82,45 +81,49 @@ export class SyncEngine {
     return this.getState();
   }
 
-  /** Push pending local changes to the server. */
+  /** Push pending local changes to the server using state-based CRDT. */
   async push(): Promise<void> {
     const entries = await this.callbacks.getPendingEntries();
     if (entries.length === 0) return;
 
-    const pushEntries: (SyncPushEntry & { _localId: number })[] = entries.map((e) => ({
-      _localId: e.id,
-      idempotency_key: e.idempotency_key,
-      entity_type: e.entity_type as SyncEntityType,
-      operation: e.operation as SyncOperation,
-      server_id: null,
-      payload: { ...JSON.parse(e.payload) as Record<string, unknown>, _local_entity_id: e.entity_id },
-    }));
+    // Deduplicate by entity — multiple queue entries for the same entity
+    // collapse to a single state push.
+    const seen = new Set<string>();
+    const patients: SyncRecordState[] = [];
+    const appointments: SyncRecordState[] = [];
+    const bills: SyncRecordState[] = [];
+
+    for (const entry of entries) {
+      const key = `${entry.entity_type}:${entry.entity_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const state = await this.callbacks.getEntityState(entry.entity_type, entry.entity_id);
+      if (!state) continue;
+
+      const rec: SyncRecordState = {
+        id: state.id as string,
+        hlc_ts: state.hlc_ts as number,
+        hlc_counter: state.hlc_counter as number,
+        hlc_node: state.hlc_node as string,
+        is_deleted: state.is_deleted as boolean,
+        data: state,
+      };
+
+      if (entry.entity_type === "patient") patients.push(rec);
+      else if (entry.entity_type === "appointment") appointments.push(rec);
+      else if (entry.entity_type === "bill") bills.push(rec);
+    }
 
     try {
-      const { synced: results, errors } = await this.callbacks.pushToServer(pushEntries);
+      const response = await this.callbacks.pushToServer(patients, appointments, bills);
 
-      // Mark successfully synced entries
-      const syncedIds = results.map((r) => r.local_id);
-      if (syncedIds.length > 0) {
-        await this.callbacks.markSynced(syncedIds);
-      }
+      // Apply merged results back (server may have won some fields)
+      await this.callbacks.applyPulledData(response.merged);
 
-      // Conflict errors: server has a newer version. Mark these as synced
-      // (discard local change) — the next pull will bring the server version.
-      const conflictIds = errors
-        .filter((e) => e.error.startsWith("conflict:"))
-        .map((e) => e.local_id);
-      if (conflictIds.length > 0) {
-        await this.callbacks.markSynced(conflictIds);
-      }
-
-      // Non-conflict errors: mark as failed for retry
-      const retriableErrors = errors.filter((e) => !e.error.startsWith("conflict:"));
-      if (retriableErrors.length > 0) {
-        const failedIds = retriableErrors.map((e) => e.local_id);
-        const errorMsg = retriableErrors.map((e) => e.error).join("; ");
-        await this.callbacks.markFailed(failedIds, errorMsg);
-      }
+      // Mark all queue entries as synced
+      const allIds = entries.map((e) => e.id);
+      await this.callbacks.markSynced(allIds);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const allIds = entries.map((e) => e.id);
@@ -128,7 +131,7 @@ export class SyncEngine {
     }
   }
 
-  /** Pull remote changes and apply them locally. */
+  /** Pull remote changes and apply them locally using CRDT merge. */
   async pull(): Promise<void> {
     const lastPulledAt = await this.callbacks.getLastPulledAt();
 
@@ -153,7 +156,7 @@ export class SyncEngine {
     const lastSyncedAt = await this.callbacks.getLastPulledAt();
 
     return {
-      is_online: true, // Caller should overlay network status
+      is_online: true,
       is_syncing: this._isSyncing,
       last_synced_at: lastSyncedAt,
       pending_count: counts.pending,

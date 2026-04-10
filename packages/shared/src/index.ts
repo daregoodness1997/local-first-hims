@@ -1,3 +1,54 @@
+// ── Hybrid Logical Clock (CRDT) ──────────────────────────
+
+/** Hybrid Logical Clock — provides a total order across distributed nodes. */
+export interface HLC {
+  ts: number;      // physical time (ms since epoch)
+  counter: number; // logical counter for same-ms events
+  node: string;    // device / node id for deterministic tie-breaking
+}
+
+/** Create a fresh HLC for the current wall-clock time. */
+export function hlcNow(node: string): HLC {
+  return { ts: Date.now(), counter: 0, node };
+}
+
+/** Increment the local HLC after a local write. */
+export function hlcIncrement(local: HLC, node: string): HLC {
+  const now = Date.now();
+  if (now > local.ts) {
+    return { ts: now, counter: 0, node };
+  }
+  return { ts: local.ts, counter: local.counter + 1, node };
+}
+
+/** Merge a local and remote HLC (receive event). */
+export function hlcReceive(local: HLC, remote: HLC, node: string): HLC {
+  const now = Date.now();
+  const maxTs = Math.max(now, local.ts, remote.ts);
+  if (maxTs === now && now > local.ts && now > remote.ts) {
+    return { ts: now, counter: 0, node };
+  }
+  if (maxTs === local.ts && local.ts === remote.ts) {
+    return { ts: maxTs, counter: Math.max(local.counter, remote.counter) + 1, node };
+  }
+  if (maxTs === local.ts) {
+    return { ts: maxTs, counter: local.counter + 1, node };
+  }
+  return { ts: maxTs, counter: remote.counter + 1, node };
+}
+
+/**
+ * Compare two HLCs. Returns < 0 if a < b, 0 if equal, > 0 if a > b.
+ * This is a total order: (ts, counter, node).
+ */
+export function hlcCompare(a: HLC, b: HLC): number {
+  if (a.ts !== b.ts) return a.ts - b.ts;
+  if (a.counter !== b.counter) return a.counter - b.counter;
+  if (a.node < b.node) return -1;
+  if (a.node > b.node) return 1;
+  return 0;
+}
+
 // ── Core Entities ────────────────────────────────────────
 
 export type UserRole = "admin" | "doctor" | "staff";
@@ -33,13 +84,16 @@ export interface AuthSession {
 }
 
 export interface Patient {
-  id: number;
-  server_id: string | null;
+  id: string;
   name: string;
   age: number;
   gender: string;
   phone: string;
   address: string;
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }
@@ -53,39 +107,45 @@ export interface CreatePatient {
 }
 
 export interface Appointment {
-  id: number;
-  server_id: string | null;
-  patient_id: number;
+  id: string;
+  patient_id: string;
   patient_name?: string;
   doctor: string;
   datetime: string;
   status: "Scheduled" | "Completed" | "Cancelled";
   notes: string;
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }
 
 export interface CreateAppointment {
-  patient_id: number;
+  patient_id: string;
   doctor: string;
   datetime: string;
   notes: string;
 }
 
 export interface Bill {
-  id: number;
-  server_id: string | null;
-  patient_id: number;
+  id: string;
+  patient_id: string;
   patient_name?: string;
   description: string;
   amount: number;
   status: "Pending" | "Paid";
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }
 
 export interface CreateBill {
-  patient_id: number;
+  patient_id: string;
   description: string;
   amount: number;
 }
@@ -105,46 +165,42 @@ export type SyncStatus = "pending" | "synced" | "failed";
 
 export interface SyncQueueEntry {
   id: number;
-  idempotency_key: string;
   entity_type: SyncEntityType;
-  entity_id: number;
-  operation: SyncOperation;
-  payload: string;
+  entity_id: string;
   status: SyncStatus;
   retry_count: number;
   error_message: string | null;
   created_at: string;
 }
 
+/**
+ * State-based CRDT sync: push full record states with HLC.
+ */
 export interface SyncPushRequest {
-  entries: SyncPushEntry[];
   device_id: string;
-  last_pulled_at: string | null;
+  changes: {
+    patients: SyncRecordState[];
+    appointments: SyncRecordState[];
+    bills: SyncRecordState[];
+  };
 }
 
-export interface SyncPushEntry {
-  idempotency_key: string;
-  entity_type: SyncEntityType;
-  operation: SyncOperation;
-  server_id: string | null;
-  payload: Record<string, unknown>;
+/** A full record state for CRDT merge. */
+export interface SyncRecordState {
+  id: string;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
+  is_deleted: boolean;
+  data: Record<string, unknown>;
 }
 
 export interface SyncPushResponse {
-  synced: SyncPushResultItem[];
-  errors: SyncPushErrorItem[];
-}
-
-export interface SyncPushResultItem {
-  entity_type: SyncEntityType;
-  local_id: number;
-  server_id: string;
-}
-
-export interface SyncPushErrorItem {
-  entity_type: SyncEntityType;
-  local_id: number;
-  error: string;
+  merged: {
+    patients: SyncPullPatient[];
+    appointments: SyncPullAppointment[];
+    bills: SyncPullBill[];
+  };
 }
 
 export interface SyncPullResponse {
@@ -155,35 +211,47 @@ export interface SyncPullResponse {
 }
 
 export interface SyncPullPatient {
-  server_id: string;
+  id: string;
   name: string;
   age: number;
   gender: string;
   phone: string;
   address: string;
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }
 
 export interface SyncPullAppointment {
-  server_id: string;
-  patient_server_id: string;
+  id: string;
+  patient_id: string;
   patient_name?: string;
   doctor: string;
   datetime: string;
   status: string;
   notes: string;
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }
 
 export interface SyncPullBill {
-  server_id: string;
-  patient_server_id: string;
+  id: string;
+  patient_id: string;
   patient_name?: string;
   description: string;
   amount: number;
   status: string;
+  is_deleted: boolean;
+  hlc_ts: number;
+  hlc_counter: number;
+  hlc_node: string;
   updated_at: string;
   created_at: string;
 }

@@ -1,7 +1,13 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import { ApiClient, SyncManager } from "@hims/api";
 import type { SyncEngineCallbacks } from "@hims/api";
-import type { SyncState, SyncQueueEntry, SyncPushEntry, SyncPushResultItem, SyncPushErrorItem } from "@hims/shared";
+import type {
+  SyncState,
+  SyncQueueEntry,
+  SyncRecordState,
+  SyncPushResponse,
+  SyncPullResponse,
+} from "@hims/shared";
 import * as browserDb from "../services/browser-db";
 
 function isTauri(): boolean {
@@ -23,6 +29,7 @@ const DEFAULT_STATE: SyncState = {
 
 /**
  * Creates the SyncEngineCallbacks that bridge @hims/api to Tauri invoke calls.
+ * Uses state-based CRDT sync with HLC timestamps.
  */
 function createTauriCallbacks(client: ApiClient): SyncEngineCallbacks {
   return {
@@ -30,38 +37,23 @@ function createTauriCallbacks(client: ApiClient): SyncEngineCallbacks {
       return tauriInvoke("get_pending_sync_entries");
     },
 
-    async pushToServer(entries: SyncPushEntry[]): Promise<{ synced: SyncPushResultItem[]; errors: SyncPushErrorItem[] }> {
-      // Build a map from sync_queue id (_localId) → entity_id so we can
-      // call setEntityServerId with the actual entity row id, not the queue id.
-      const queueIdToEntityId = new Map<number, number>();
-      for (const e of entries) {
-        const queueId = (e as unknown as Record<string, unknown>)._localId as number | undefined;
-        const entityId = (e.payload as Record<string, unknown>)._local_entity_id as number | undefined;
-        if (queueId != null && entityId != null) {
-          queueIdToEntityId.set(queueId, entityId);
-        }
-      }
-
-      const response = await client.pushChanges({
-        entries,
-        device_id: await getDeviceId(),
-        last_pulled_at: await tauriInvoke<string | null>("get_sync_meta", { key: "last_pulled_at" }),
-      });
-
-      // Update local server_ids for newly created entities
-      for (const item of response.synced) {
-        const entityId = queueIdToEntityId.get(item.local_id) ?? item.local_id;
-        await tauriInvoke("set_entity_server_id", {
-          entityType: item.entity_type,
-          localId: entityId,
-          serverId: item.server_id,
-        });
-      }
-
-      return { synced: response.synced, errors: response.errors };
+    async getEntityState(entityType: string, entityId: string): Promise<Record<string, unknown> | null> {
+      return tauriInvoke("get_entity_state", { entityType, entityId });
     },
 
-    async pullFromServer(lastPulledAt: string | null) {
+    async pushToServer(
+      patients: SyncRecordState[],
+      appointments: SyncRecordState[],
+      bills: SyncRecordState[],
+    ): Promise<SyncPushResponse> {
+      const deviceId = await getDeviceId();
+      return client.pushChanges({
+        device_id: deviceId,
+        changes: { patients, appointments, bills },
+      });
+    },
+
+    async pullFromServer(lastPulledAt: string | null): Promise<SyncPullResponse> {
       return client.pullChanges(lastPulledAt);
     },
 
@@ -97,6 +89,7 @@ function createTauriCallbacks(client: ApiClient): SyncEngineCallbacks {
 
 /**
  * Creates the SyncEngineCallbacks that bridge @hims/api to browser sql.js DB.
+ * Uses state-based CRDT sync with HLC timestamps.
  */
 function createBrowserCallbacks(client: ApiClient): SyncEngineCallbacks {
   return {
@@ -104,33 +97,23 @@ function createBrowserCallbacks(client: ApiClient): SyncEngineCallbacks {
       return browserDb.getPendingSyncEntries();
     },
 
-    async pushToServer(entries: SyncPushEntry[]): Promise<{ synced: SyncPushResultItem[]; errors: SyncPushErrorItem[] }> {
-      // Build a map from sync_queue id (_localId) → entity_id so we can
-      // call setEntityServerId with the actual entity row id, not the queue id.
-      const queueIdToEntityId = new Map<number, number>();
-      for (const e of entries) {
-        const queueId = (e as unknown as Record<string, unknown>)._localId as number | undefined;
-        const entityId = (e.payload as Record<string, unknown>)._local_entity_id as number | undefined;
-        if (queueId != null && entityId != null) {
-          queueIdToEntityId.set(queueId, entityId);
-        }
-      }
-
-      const response = await client.pushChanges({
-        entries,
-        device_id: await getBrowserDeviceId(),
-        last_pulled_at: await browserDb.getSyncMeta("last_pulled_at"),
-      });
-
-      for (const item of response.synced) {
-        const entityId = queueIdToEntityId.get(item.local_id) ?? item.local_id;
-        await browserDb.setEntityServerId(item.entity_type, entityId, item.server_id);
-      }
-
-      return { synced: response.synced, errors: response.errors };
+    async getEntityState(entityType: string, entityId: string): Promise<Record<string, unknown> | null> {
+      return browserDb.getEntityState(entityType, entityId);
     },
 
-    async pullFromServer(lastPulledAt: string | null) {
+    async pushToServer(
+      patients: SyncRecordState[],
+      appointments: SyncRecordState[],
+      bills: SyncRecordState[],
+    ): Promise<SyncPushResponse> {
+      const deviceId = await getBrowserDeviceId();
+      return client.pushChanges({
+        device_id: deviceId,
+        changes: { patients, appointments, bills },
+      });
+    },
+
+    async pullFromServer(lastPulledAt: string | null): Promise<SyncPullResponse> {
       return client.pullChanges(lastPulledAt);
     },
 

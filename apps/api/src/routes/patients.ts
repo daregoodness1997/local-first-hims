@@ -61,17 +61,24 @@ function toDto(p: {
   gender: string;
   phone: string;
   address: string;
+  isDeleted: boolean;
+  hlcTs: bigint;
+  hlcCounter: number;
+  hlcNode: string;
   updatedAt: Date;
   createdAt: Date;
 }) {
   return {
-    id: 0,
-    server_id: p.id,
+    id: p.id,
     name: p.name,
     age: p.age,
     gender: p.gender,
     phone: p.phone,
     address: p.address,
+    is_deleted: p.isDeleted,
+    hlc_ts: Number(p.hlcTs),
+    hlc_counter: p.hlcCounter,
+    hlc_node: p.hlcNode,
     updated_at: p.updatedAt.toISOString(),
     created_at: p.createdAt.toISOString(),
   };

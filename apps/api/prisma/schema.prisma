@@ -8,14 +8,18 @@ datasource db {
 }
 
 model Patient {
-  id        String   @id @default(uuid())
-  name      String
-  age       Int
-  gender    String
-  phone     String   @default("")
-  address   String   @default("")
-  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
-  createdAt DateTime @default(now()) @map("created_at")
+  id         String   @id @default(uuid())
+  name       String
+  age        Int
+  gender     String
+  phone      String   @default("")
+  address    String   @default("")
+  isDeleted  Boolean  @default(false) @map("is_deleted")
+  hlcTs      BigInt   @default(0) @map("hlc_ts")
+  hlcCounter Int      @default(0) @map("hlc_counter")
+  hlcNode    String   @default("") @map("hlc_node")
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+  createdAt  DateTime @default(now()) @map("created_at")
 
   appointments Appointment[]
   bills        Bill[]
@@ -24,14 +28,18 @@ model Patient {
 }
 
 model Appointment {
-  id        String   @id @default(uuid())
-  patientId String   @map("patient_id")
-  doctor    String
-  datetime  String
-  status    String   @default("Scheduled")
-  notes     String   @default("")
-  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
-  createdAt DateTime @default(now()) @map("created_at")
+  id         String   @id @default(uuid())
+  patientId  String   @map("patient_id")
+  doctor     String
+  datetime   String
+  status     String   @default("Scheduled")
+  notes      String   @default("")
+  isDeleted  Boolean  @default(false) @map("is_deleted")
+  hlcTs      BigInt   @default(0) @map("hlc_ts")
+  hlcCounter Int      @default(0) @map("hlc_counter")
+  hlcNode    String   @default("") @map("hlc_node")
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at")
+  createdAt  DateTime @default(now()) @map("created_at")
 
   patient Patient @relation(fields: [patientId], references: [id])
 
@@ -44,6 +52,10 @@ model Bill {
   description String
   amount      Float
   status      String   @default("Pending")
+  isDeleted   Boolean  @default(false) @map("is_deleted")
+  hlcTs       BigInt   @default(0) @map("hlc_ts")
+  hlcCounter  Int      @default(0) @map("hlc_counter")
+  hlcNode     String   @default("") @map("hlc_node")
   updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
   createdAt   DateTime @default(now()) @map("created_at")
 

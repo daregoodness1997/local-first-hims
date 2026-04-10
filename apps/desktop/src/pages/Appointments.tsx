@@ -53,8 +53,8 @@ function Appointments() {
           </thead>
           <tbody>
             {appointments.map((a) => (
-              <tr key={a.server_id ?? a.id}>
-                <td title={a.server_id ?? undefined}>{a.server_id ? a.server_id.slice(0, 8) : a.id}</td>
+              <tr key={a.id}>
+                <td title={String(a.id)}>{String(a.id).slice(0, 8)}</td>
                 <td>{a.patient_name ?? a.patient_id}</td>
                 <td>{a.doctor}</td>
                 <td>{a.datetime}</td>
