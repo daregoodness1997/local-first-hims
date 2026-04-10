@@ -1,0 +1,91 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Patient {
+  id        String   @id @default(uuid())
+  name      String
+  age       Int
+  gender    String
+  phone     String   @default("")
+  address   String   @default("")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  appointments Appointment[]
+  bills        Bill[]
+
+  @@map("patients")
+}
+
+model Appointment {
+  id        String   @id @default(uuid())
+  patientId String   @map("patient_id")
+  doctor    String
+  datetime  String
+  status    String   @default("Scheduled")
+  notes     String   @default("")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  patient Patient @relation(fields: [patientId], references: [id])
+
+  @@map("appointments")
+}
+
+model Bill {
+  id          String   @id @default(uuid())
+  patientId   String   @map("patient_id")
+  description String
+  amount      Float
+  status      String   @default("Pending")
+  updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  patient Patient @relation(fields: [patientId], references: [id])
+
+  @@map("bills")
+}
+
+model SyncDevice {
+  id           String   @id
+  userId       String   @map("user_id")
+  lastSeenAt   DateTime @default(now()) @map("last_seen_at")
+  lastPushedAt DateTime @default(now()) @map("last_pushed_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("sync_devices")
+}
+
+model SyncLog {
+  id             String   @id @default(uuid())
+  idempotencyKey String   @unique @map("idempotency_key")
+  entityType     String   @map("entity_type")
+  localId        Int      @map("local_id")
+  serverId       String   @map("server_id")
+  deviceId       String   @map("device_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  @@map("sync_log")
+}
+
+model User {
+  id        String   @id @default(uuid())
+  username  String   @unique
+  password  String
+  fullName  String   @map("full_name")
+  role      String   @default("staff")
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+
+  devices SyncDevice[]
+
+  @@map("users")
+}
